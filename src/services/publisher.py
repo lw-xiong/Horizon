@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import logging
 
 from rich.console import Console
 
@@ -13,6 +14,8 @@ from .email import EmailManager
 from .pages import save_pages_post
 from .webhook import WebhookNotifier
 from .wechat import WeChatNotifier
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -85,22 +88,43 @@ class DigestPublisher:
                 self.console.print(f"{self.icons['email']} Sending {lang.upper()} email summary...", markup=False)
                 subject = f"Horizon Summary ({lang.upper()}) - {date}"
                 subscribers = self.storage.load_subscribers()
-                sent = self.email.send_daily_summary(summary, subject, subscribers, language=lang)
-                digest.deliveries["Email"] = DeliveryCount(sent, len(subscribers))
+                try:
+                    sent = self.email.send_daily_summary(summary, subject, subscribers, language=lang)
+                    digest.deliveries["Email"] = DeliveryCount(sent, len(subscribers))
+                except Exception as exc:
+                    self._delivery_failed(digest, "Email", len(subscribers), exc)
             if self.webhook:
-                messages = await self.webhook.send_daily_summary(
-                    summary=summary,
-                    important_items=localized,
-                    all_items_count=total_fetched,
-                    date=date,
-                    lang=lang,
-                    summarizer=self.summarizer,
-                )
-                digest.deliveries["Webhook"] = DeliveryCount(sum(m.sent for m in messages), len(messages))
+                try:
+                    messages = await self.webhook.send_daily_summary(
+                        summary=summary,
+                        important_items=localized,
+                        all_items_count=total_fetched,
+                        date=date,
+                        lang=lang,
+                        summarizer=self.summarizer,
+                    )
+                    digest.deliveries["Webhook"] = DeliveryCount(sum(m.sent for m in messages), len(messages))
+                except Exception as exc:
+                    self._delivery_failed(digest, "Webhook", 1, exc)
             if self.wechat:
-                result = await self.wechat.send_daily_summary(summary, lang)
-                digest.deliveries["WeChat"] = DeliveryCount(int(result.sent), 0 if result.language_filtered else 1)
+                try:
+                    result = await self.wechat.send_daily_summary(summary, lang)
+                    digest.deliveries["WeChat"] = DeliveryCount(int(result.sent), 0 if result.language_filtered else 1)
+                except Exception as exc:
+                    self._delivery_failed(digest, "WeChat", 1, exc)
         return published
+
+    def _delivery_failed(
+        self, digest: PublishedDigest, channel: str, expected: int, exc: Exception
+    ) -> None:
+        # One broken channel must not abort the remaining channels or languages.
+        digest.deliveries[channel] = DeliveryCount(0, max(expected, 1))
+        self.console.print(
+            f"{self.icons['warning']} {digest.language.upper()} {channel} delivery failed: "
+            f"{type(exc).__name__}: {exc}\n",
+            style="yellow", markup=False,
+        )
+        logger.warning("%s delivery failed for %s: %s", channel, digest.language, exc)
 
     def _publish_pages(self, summary: str, date: str, lang: str) -> bool:
         # The local archive is required, but a failed Pages copy must not block delivery.
@@ -119,4 +143,9 @@ class DigestPublisher:
         date = datetime.now(timezone.utc).date().isoformat()
         for notifier in (self.webhook, self.wechat):
             if notifier:
-                await notifier.send_failure(date=date, error_message=str(error))
+                try:
+                    await notifier.send_failure(date=date, error_message=str(error))
+                except Exception as exc:
+                    logger.warning(
+                        "%s failure notification failed: %s", type(notifier).__name__, exc
+                    )

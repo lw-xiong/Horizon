@@ -24,11 +24,17 @@ from src.models import (
     SourcesConfig,
     SourceType,
     WeChatConfig,
+    WebhookConfig,
 )
 from src.orchestrator import HorizonOrchestrator
 from src.scrapers.collector import FetchReport, SourceFetchOutcome
 from src.services.pages import _escape_jekyll_liquid
-from src.services.webhook import WebhookDeliveryResult, WebhookDeliveryStatus
+from src.services.publisher import DeliveryCount
+from src.services.webhook import (
+    WebhookDeliveryResult,
+    WebhookDeliveryStatus,
+    WebhookNotifier,
+)
 from src.services.wechat import WeChatDeliveryResult, WeChatDeliveryStatus, WeChatNotifier
 from src.storage.manager import StorageManager
 
@@ -378,3 +384,40 @@ def test_published_pages_post_escapes_liquid_while_preserving_other_outputs(pipe
     assert delivery["summary"] == summary
     assert "{% raw %}" not in delivery["summary"]
     orchestrator.publisher.wechat.send_daily_summary.assert_awaited_once_with(summary, "zh")
+
+
+def _broken_webhook(monkeypatch) -> WebhookNotifier:
+    # An invalid limit parameter makes WebhookNotifier.notify raise ValueError
+    # while rendering the URL, before its own try block.
+    monkeypatch.setenv("TEST_BROKEN_WEBHOOK_URL", "https://example.com/hook/#{date?limit=bad}")
+    return WebhookNotifier(WebhookConfig(enabled=True, url_env="TEST_BROKEN_WEBHOOK_URL"))
+
+
+def test_webhook_render_error_does_not_block_other_channels_or_languages(pipeline, monkeypatch):
+    orchestrator, _ = pipeline
+    publisher = orchestrator.publisher
+    publisher.languages = ["zh", "en"]
+    orchestrator.storage.add_subscriber("reader@example.com")
+    publisher.email = Mock()
+    publisher.email.send_daily_summary.return_value = 1
+    publisher.webhook = _broken_webhook(monkeypatch)
+
+    digests = asyncio.run(publisher.publish([], total_fetched=0, date="2026-04-01"))
+
+    assert [call.kwargs["language"] for call in publisher.email.send_daily_summary.call_args_list] == ["zh", "en"]
+    assert [call.args[1] for call in publisher.wechat.send_daily_summary.await_args_list] == ["zh", "en"]
+    for digest in digests:
+        assert digest.deliveries["Email"] == DeliveryCount(1, 1)
+        assert digest.deliveries["Webhook"] == DeliveryCount(0, 1)
+        assert digest.deliveries["WeChat"] == DeliveryCount(1, 1)
+
+
+def test_webhook_render_error_does_not_skip_wechat_failure_notice(pipeline, monkeypatch):
+    orchestrator, _ = pipeline
+    publisher = orchestrator.publisher
+    publisher.webhook = _broken_webhook(monkeypatch)
+
+    asyncio.run(publisher.notify_failure(RuntimeError("collection failed")))
+
+    publisher.wechat.send_failure.assert_awaited_once()
+    assert publisher.wechat.send_failure.await_args.kwargs["error_message"] == "collection failed"
