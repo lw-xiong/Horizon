@@ -331,6 +331,40 @@ def test_keywords_only_fetch_returns_items(monkeypatch):
     assert posted["payload"]["max_items"] == 100
 
 
+def test_keyword_runs_start_concurrently_and_keep_failures(monkeypatch):
+    monkeypatch.setenv("APIFY_TOKEN", "test_token")
+    import src.scrapers.twitter as module
+
+    monkeypatch.setattr(module, "_MAX_WAIT", 0.5)
+    monkeypatch.setattr(module, "_POLL_INTERVAL", 0.01)
+    since = datetime.now(timezone.utc) - timedelta(hours=1)
+    posted = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "/runs" in request.url.path and request.method == "POST":
+            query = json.loads(request.content)["search_query"]
+            posted.append(query)
+            return httpx.Response(200, json=_run_resp(f"run-{query}", f"ds-{query}"))
+        if "/actor-runs/" in request.url.path:
+            query = request.url.path.rsplit("-", 1)[-1]
+            if query == "BAD":
+                return httpx.Response(200, json=_status_resp("FAILED"))
+            # First keyword only succeeds once both runs were started.
+            status = "SUCCEEDED" if len(posted) == 2 else "RUNNING"
+            return httpx.Response(200, json=_status_resp(status))
+        if "/datasets/" in request.url.path:
+            query = request.url.path.split("/")[3].removeprefix("ds-")
+            return httpx.Response(200, json=[_tweet(f"tweet-{query}")])
+        raise AssertionError(f"Unexpected: {request.url}")
+
+    result = _fetch(_make_config(users=[], keywords=["AI", "BAD"]), handler, since)
+
+    assert sorted(posted) == ["AI", "BAD"]
+    assert result.status == "partial_failure"
+    assert set(result.failures) == {"search:BAD"}
+    assert [item.id for item in result.items] == ["twitter:tweet:tweet-AI"]
+
+
 def test_keyword_failure_does_not_drop_user_tweets(monkeypatch):
     monkeypatch.setenv("APIFY_TOKEN", "test_token")
     since = datetime.now(timezone.utc) - timedelta(hours=1)

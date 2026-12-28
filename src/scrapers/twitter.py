@@ -94,9 +94,10 @@ class TwitterScraper(BaseScraper):
 
         max_items = max(100, self.config.fetch_limit)
 
+        collections = []
         if users:
             logger.info(f"Fetching Twitter (Apify) for users: {users}")
-            await result.collect("profiles", self._collect_from_payload(
+            collections.append(result.collect("profiles", self._collect_from_payload(
                 token,
                 {
                     "source_mode": "profiles",
@@ -105,11 +106,11 @@ class TwitterScraper(BaseScraper):
                     "max_items": max_items,
                 },
                 since,
-            ))
+            )))
 
         for keyword in keywords:
             logger.info(f"Fetching Twitter (Apify) search for keyword: {keyword}")
-            await result.collect(f"search:{keyword}", self._collect_from_payload(
+            collections.append(result.collect(f"search:{keyword}", self._collect_from_payload(
                 token,
                 {
                     "source_mode": "search",
@@ -118,7 +119,9 @@ class TwitterScraper(BaseScraper):
                     "max_items": max_items,
                 },
                 since,
-            ))
+            )))
+
+        await asyncio.gather(*collections)
 
         result.items = list({item.id: item for item in result.items}.values())
         logger.info("Fetched %d tweets via Apify.", len(result.items))
