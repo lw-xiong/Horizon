@@ -15,14 +15,22 @@ from __future__ import annotations
 
 import asyncio
 from datetime import date, datetime, timedelta, timezone
+from io import StringIO
+import sys
+import types
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import httpx
 import pytest
+from rich.console import Console
 
-from src.models import OpenBBConfig, OpenBBWatchlist, SourceType
+from src.cli.icons import get_icons
+from src.models import Config, ContentItem, OpenBBConfig, OpenBBWatchlist, SourceType
+from src.scrapers.collector import SourceCollector
+from src.scrapers.hackernews import HackerNewsScraper
 from src.scrapers.openbb import OpenBBScraper
+from src.scrapers.base import FetchResult
 
 
 def _cfg(**overrides) -> OpenBBConfig:
@@ -47,6 +55,18 @@ def _make_scraper(config: OpenBBConfig, obb: object) -> OpenBBScraper:
     scraper = OpenBBScraper(config, client)
     scraper._obb = obb
     return scraper
+
+
+def _install_broken_openbb(monkeypatch) -> None:
+    module = types.ModuleType("openbb")
+
+    def broken_getattr(name: str):
+        if name == "obb":
+            raise RuntimeError("plugin boom")
+        raise AttributeError(name)
+
+    module.__getattr__ = broken_getattr
+    monkeypatch.setitem(sys.modules, "openbb", module)
 
 
 _SENTINEL = object()
@@ -82,6 +102,20 @@ class TestFetchGuards:
         assert result.items == []
         assert result.status == "failure"
         assert "openbb" in result.failures
+
+    def test_reports_failure_when_openbb_import_raises(self, monkeypatch, caplog):
+        _install_broken_openbb(monkeypatch)
+        client = httpx.AsyncClient()
+        try:
+            scraper = OpenBBScraper(_cfg(), client)
+            since = datetime.now(timezone.utc) - timedelta(days=1)
+            result = asyncio.run(scraper.fetch(since))
+        finally:
+            asyncio.run(client.aclose())
+        assert result.items == []
+        assert result.status == "failure"
+        assert "openbb" in result.failures
+        assert "RuntimeError" in caplog.text
 
     def test_returns_empty_when_disabled(self):
         obb = MagicMock()
@@ -401,3 +435,32 @@ def test_news_failure_preserves_filings():
     assert "megacaps" in result.failures
     item, = result.items
     assert item.content == "Filing items: 2.02,9.01"
+
+
+def test_broken_openbb_install_does_not_abort_other_sources(monkeypatch):
+    _install_broken_openbb(monkeypatch)
+    config = Config.model_validate({
+        "ai": {"provider": "openai", "model": "test", "api_key_env": "TEST_API_KEY"},
+        "sources": {
+            "hackernews": {"enabled": True},
+            "reddit": {"enabled": False},
+            "telegram": {"enabled": False},
+            "openbb": {"watchlists": [{"name": "tech", "symbols": ["NVDA"]}]},
+        },
+    })
+    collector = SourceCollector(config, Console(file=StringIO()), get_icons())
+    since = datetime.now(timezone.utc) - timedelta(days=1)
+    item_id = "hn:1"
+    item = ContentItem(
+        id=item_id, source_type=SourceType.HACKERNEWS, title="story",
+        url=f"https://example.com/{item_id}", content="content", author="tester",
+        published_at=since,
+    )
+    monkeypatch.setattr(HackerNewsScraper, "fetch", AsyncMock(return_value=FetchResult(items=[item])))
+
+    report = asyncio.run(collector.fetch(since))
+
+    assert report.items == [item]
+    assert {outcome.source_name: outcome.status for outcome in report.outcomes} == {
+        "Hacker News": "success", "OpenBB": "failure",
+    }

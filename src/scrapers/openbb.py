@@ -65,12 +65,13 @@ class OpenBBScraper(BaseScraper):
 
     @staticmethod
     def _try_import_obb() -> Optional[Any]:
-        """Try to import the OpenBB App, returning None if not installed.
+        """Try to import the OpenBB App, returning None if unavailable.
 
         Importing ``openbb`` is expensive (loads every registered
         extension), so we do it once at construction time. If the user
-        did not install the ``openbb`` optional extra, fetch() reports the
-        missing dependency in its result.
+        did not install the ``openbb`` optional extra, or the installed
+        SDK fails to build its extension registry, fetch() reports the
+        source failure in its result.
         """
         try:
             from openbb import obb
@@ -80,6 +81,13 @@ class OpenBBScraper(BaseScraper):
                 "OpenBB source is enabled but the 'openbb' package is not "
                 "installed. Install it with: "
                 "uv pip install --only-binary=:all: openbb"
+            )
+            return None
+        except Exception as exc:
+            logger.warning(
+                "OpenBB source is enabled but importing 'openbb' failed "
+                "(%s): %s",
+                type(exc).__name__, exc,
             )
             return None
 
